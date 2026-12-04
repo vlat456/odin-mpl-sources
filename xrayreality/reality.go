@@ -9,6 +9,10 @@
 // tls.GetFingerprint is this package's copy (fingerprint.go); the Config.Show diagnostics, the MasterKeyLog key-log writer and the
 // Mldsa65Verify branch are dropped (unset by every caller here: zero values, upstream takes the same path); Server, Conn and
 // HandshakeAddress are not copied (no caller).
+// DIVERGENCE (owner 2026-12-04, N-447): the cover spider is machines on one fsm.Loop (spider.go), not a goroutine with
+// sleeps: each interval pause is a bound drawn from SpiderY[6..7], UClient's refusal is held by a bound drawn from
+// SpiderY[8..9]. Requests, cookies, paths and draws are upstream's; a crawler ends at its last page (upstream sleeps
+// once more before its goroutine returns), and a page's body is closed when read (upstream: when its get returns).
 
 package xrayreality
 
@@ -20,14 +24,10 @@ import (
 	"crypto/hmac"
 	"crypto/sha256"
 	"crypto/sha512"
-	gotls "crypto/tls"
 	"crypto/x509"
 	"encoding/binary"
-	"io"
-	"net/http"
 	"reflect"
 	"regexp"
-	"strings"
 	"sync"
 	"time"
 	"unsafe"
@@ -36,9 +36,7 @@ import (
 	"github.com/xtls/xray-core/common/crypto"
 	"github.com/xtls/xray-core/common/errors"
 	"github.com/xtls/xray-core/common/net"
-	"github.com/xtls/xray-core/common/utils"
 	"golang.org/x/crypto/hkdf"
-	"golang.org/x/net/http2"
 )
 
 // The client version stamped into SessionId[0..2] — xray-core v1.260327.0's core.Version_x/y/z (core/core.go). The REALITY server checks it
@@ -148,84 +146,7 @@ func UClient(c net.Conn, config *Config, ctx context.Context, dest net.Destinati
 	}
 	if !uConn.Verified {
 		errors.LogError(ctx, "REALITY: received real certificate (potential MITM or redirection)")
-		go func() {
-			client := &http.Client{
-				Transport: &http2.Transport{
-					DialTLSContext: func(ctx context.Context, network, addr string, cfg *gotls.Config) (net.Conn, error) {
-						return uConn, nil
-					},
-				},
-			}
-			prefix := []byte("https://" + uConn.ServerName)
-			maps.Lock()
-			if maps.maps == nil {
-				maps.maps = make(map[string]map[string]struct{})
-			}
-			paths := maps.maps[uConn.ServerName]
-			if paths == nil {
-				paths = make(map[string]struct{})
-				paths[config.SpiderX] = struct{}{}
-				maps.maps[uConn.ServerName] = paths
-			}
-			firstURL := string(prefix) + getPathLocked(paths)
-			maps.Unlock()
-			get := func(first bool) {
-				var (
-					req  *http.Request
-					resp *http.Response
-					err  error
-					body []byte
-				)
-				if first {
-					req, _ = http.NewRequest("GET", firstURL, nil)
-				} else {
-					maps.Lock()
-					req, _ = http.NewRequest("GET", string(prefix)+getPathLocked(paths), nil)
-					maps.Unlock()
-				}
-				if req == nil {
-					return
-				}
-				utils.TryDefaultHeadersWith(req.Header, "nav")
-				times := 1
-				if !first {
-					times = int(crypto.RandBetween(config.SpiderY[4], config.SpiderY[5]))
-				}
-				for j := 0; j < times; j++ {
-					if !first && j == 0 {
-						req.Header.Set("Referer", firstURL)
-					}
-					req.AddCookie(&http.Cookie{Name: "padding", Value: strings.Repeat("0", int(crypto.RandBetween(config.SpiderY[0], config.SpiderY[1])))})
-					if resp, err = client.Do(req); err != nil {
-						break
-					}
-					defer resp.Body.Close()
-					req.Header.Set("Referer", req.URL.String())
-					if body, err = io.ReadAll(resp.Body); err != nil {
-						break
-					}
-					maps.Lock()
-					for _, m := range href.FindAllSubmatch(body, -1) {
-						m[1] = bytes.TrimPrefix(m[1], prefix)
-						if !bytes.Contains(m[1], dot) {
-							paths[string(m[1])] = struct{}{}
-						}
-					}
-					req.URL.Path = getPathLocked(paths)
-					maps.Unlock()
-					if !first {
-						time.Sleep(time.Duration(crypto.RandBetween(config.SpiderY[6], config.SpiderY[7])) * time.Millisecond) // interval
-					}
-				}
-			}
-			get(true)
-			concurrency := int(crypto.RandBetween(config.SpiderY[2], config.SpiderY[3]))
-			for i := 0; i < concurrency; i++ {
-				go get(false)
-			}
-			// Do not close the connection
-		}()
-		time.Sleep(time.Duration(crypto.RandBetween(config.SpiderY[8], config.SpiderY[9])) * time.Millisecond) // return
+		crawl(uConn, config) // the cover spider, and the refusal held for SpiderY[8..9] (spider.go)
 		return nil, errors.New("REALITY: processed invalid connection").AtWarning()
 	}
 	return uConn, nil
