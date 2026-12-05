@@ -1,0 +1,45 @@
+diff -ruN a/common.go b/common.go
+--- a/common.go	2026-10-06 16:39:52
++++ b/common.go	2026-10-06 16:39:52
+@@ -1806,3 +1806,22 @@
+ 
+ 	return true
+ }
++
++// AuthVerifier is an odin fork addition (ADR-067, gh #409). A target conn
++// returned by Config.DialContext may implement it to receive the Reality auth
++// verdict for that connection. SetAuthed is called at most once per conn,
++// inside Server's auth critical section (after the embedded-auth decision,
++// still under the mutex), with authed = (this connection passed Reality's
++// embedded-auth check). The early-break paths (non-TLS / non-TLS1.3 / off-pool
++// SNI) never reach the auth check, so SetAuthed is NOT called there — no-call
++// means unauthed by convention. Reality stays the SINGLE owner of the auth
++// decision — the caller consumes the verdict as a Fact and never recomputes it
++// (СУПЕР-ПРАВИЛО №1).
++//
++// Upstream (github.com/xtls/reality) has no such type. The seam is the whole
++// point of the vendored fork: any upstream bump MUST re-apply
++// third_party/patches/reality-authseam.patch (compile barrier: internal/tunnel
++// references this symbol). See gotcha docs/reference/context.md §11 #135.
++type AuthVerifier interface {
++	SetAuthed(authed bool)
++}
+diff -ruN a/tls.go b/tls.go
+--- a/tls.go	2026-10-06 16:39:52
++++ b/tls.go	2026-10-06 16:39:52
+@@ -265,6 +265,15 @@
+ 			if config.Show {
+ 				fmt.Printf("REALITY remoteAddr: %v\ths.c.conn == conn: %v\n", remoteAddr, hs.c.conn == conn)
+ 			}
++			// odin fork seam (ADR-067, gh #409): publish the auth verdict to
++			// a DialContext-returned target implementing AuthVerifier. Reached
++			// ONLY after the ClientHello was read and the embedded-auth check
++			// ran; the early-break paths above (non-TLS / non-TLS1.3 / off-pool
++			// SNI) skip it by convention = unauthed. authed = (this conn passed
++			// the embedded-auth check). Reality stays the single auth owner.
++			if v, ok := target.(AuthVerifier); ok {
++				v.SetAuthed(hs.c.conn == conn)
++			}
+ 			break
+ 		}
+ 		mutex.Unlock()

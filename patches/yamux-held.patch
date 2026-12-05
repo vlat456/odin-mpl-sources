@@ -1,0 +1,75 @@
+diff -ruN a/session.go b/session.go
+--- a/session.go	2026-12-05 08:03:37.834129429 -0500
++++ b/session.go	2026-12-05 08:19:07.549906906 -0500
+@@ -41,6 +41,15 @@
+ 
+ var nullMemoryManager = &nullMemoryManagerImpl{}
+ 
++// Holder is an odin fork addition (third_party/patches/yamux-held.patch): a MemoryManager that also implements it is told
++// every byte its stream's receive buffer takes (Hold, before the bytes are buffered: false refuses them — the frame is
++// discarded and the stream reset) and gives back to its reader (Free). Upstream counts windows only; the fork counts
++// the bytes a stream actually holds.
++type Holder interface {
++	Hold(n int) bool
++	Free(n int)
++}
++
+ // Session is used to wrap a reliable ordered connection and to
+ // multiplex it into multiple streams.
+ type Session struct {
+diff -ruN a/stream.go b/stream.go
+--- a/stream.go	2026-12-05 08:03:37.834129429 -0500
++++ b/stream.go	2026-12-05 08:19:07.549906906 -0500
+@@ -32,6 +32,8 @@
+ 	sendWindow uint32
+ 
+ 	memorySpan MemoryManager
++	// held is memorySpan as a Holder, or nil (odin fork).
++	held Holder
+ 
+ 	id      uint32
+ 	session *Session
+@@ -72,6 +74,7 @@
+ 		recvNotifyCh: make(chan struct{}, 1),
+ 		sendNotifyCh: make(chan struct{}, 1),
+ 	}
++	s.held, _ = memorySpan.(Holder)
+ 	return s
+ }
+ 
+@@ -80,6 +83,11 @@
+ 	return s.session
+ }
+ 
++// MemorySpan is the stream's MemoryManager (odin fork: its server charges the stream's service to it).
++func (s *Stream) MemorySpan() MemoryManager {
++	return s.memorySpan
++}
++
+ // StreamID returns the ID of this stream
+ func (s *Stream) StreamID() uint32 {
+ 	return s.id
+@@ -120,6 +128,9 @@
+ 
+ 	// Read any bytes
+ 	n, _ = s.recvBuf.Read(b)
++	if n > 0 && s.held != nil {
++		s.held.Free(n)
++	}
+ 
+ 	// Send a window update potentially
+ 	err = s.sendWindowUpdate(s.readDeadline.wait())
+@@ -475,6 +486,13 @@
+ 		return nil
+ 	}
+ 
++	// odin fork: bytes the span refuses are discarded and the stream reset.
++	if s.held != nil && !s.held.Hold(int(length)) {
++		if _, err := io.CopyN(io.Discard, conn, int64(length)); err != nil {
++			return err
++		}
++		return s.Reset()
++	}
+ 	// Copy into buffer
+ 	if err := s.recvBuf.Append(conn, length); err != nil {
+ 		s.session.logger.Printf("[ERR] yamux: Failed to read stream data on stream %d: %v", s.id, err)
